@@ -2,13 +2,23 @@ name: HeartSync CI/CD Pipeline
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
+    tags:
+      - 'v*'
   pull_request:
-    branches: [main]
+    branches: [main, develop]
+
+env:
+  REGISTRY: docker.io
+  DOCKER_BUILDKIT: 1
+  COMPOSE_DOCKER_CLI_BUILD: 1
 
 jobs:
+  # ============================================================================
+  # CLIENT (FRONTEND) CI/CD PIPELINE
+  # ============================================================================
   client-ci:
-    name: Frontend CI (Client)
+    name: Frontend CI - Build & Test
     runs-on: ubuntu-latest
 
     steps:
@@ -34,8 +44,11 @@ jobs:
         working-directory: client
         run: npm run build
 
+  # ============================================================================
+  # SERVER (BACKEND) CI/CD PIPELINE
+  # ============================================================================
   server-ci:
-    name: Backend CI (Server)
+    name: Backend CI - Build & Test
     runs-on: ubuntu-latest
 
     steps:
@@ -65,10 +78,96 @@ jobs:
         working-directory: server
         run: npm run build
 
-  docker-build-check:
-    name: Docker Build Verification
+  # ============================================================================
+  # DOCKER BUILD & PUSH TO DOCKER HUB
+  # ============================================================================
+  docker-build-and-push:
+    name: Docker Build & Push to Docker Hub
     runs-on: ubuntu-latest
     needs: [client-ci, server-ci]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ secrets.DOCKER_HUB_USERNAME }}
+          password: ${{ secrets.DOCKER_HUB_TOKEN }}
+
+      # ========================================================================
+      # Extract metadata for tagging
+      # ========================================================================
+      - name: Extract metadata for Backend (API)
+        id: meta-api
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ secrets.DOCKER_HUB_USERNAME }}/heartsync-api
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Extract metadata for Frontend (Client)
+        id: meta-client
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ secrets.DOCKER_HUB_USERNAME }}/heartsync-client
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      # ========================================================================
+      # Build and Push Backend (API) Docker Image
+      # ========================================================================
+      - name: Build and Push Backend (API) Docker Image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./server
+          file: ./server/Dockerfile
+          push: true
+          tags: ${{ steps.meta-api.outputs.tags }}
+          labels: ${{ steps.meta-api.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # ========================================================================
+      # Build and Push Frontend (Client) Docker Image
+      # ========================================================================
+      - name: Build and Push Frontend (Client) Docker Image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./client
+          file: ./client/Dockerfile
+          push: true
+          tags: ${{ steps.meta-client.outputs.tags }}
+          labels: ${{ steps.meta-client.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ============================================================================
+  # DOCKER BUILD VERIFICATION (PR CHECKS)
+  # ============================================================================
+  docker-build-check:
+    name: Docker Build Verification (Pull Requests)
+    runs-on: ubuntu-latest
+    needs: [client-ci, server-ci]
+    if: github.event_name == 'pull_request'
 
     steps:
       - name: Checkout Code
@@ -84,6 +183,8 @@ jobs:
           file: ./server/Dockerfile
           push: false
           tags: heartsync-api:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
       - name: Build Frontend (Client) Docker Image
         uses: docker/build-push-action@v5
@@ -92,3 +193,50 @@ jobs:
           file: ./client/Dockerfile
           push: false
           tags: heartsync-client:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ============================================================================
+  # SECURITY SCANNING
+  # ============================================================================
+  security-scan:
+    name: Security & Code Quality Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Run Trivy Vulnerability Scanner
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+
+      - name: Upload Trivy Results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v2
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+  # ============================================================================
+  # SUMMARY & NOTIFICATIONS
+  # ============================================================================
+  ci-summary:
+    name: CI Pipeline Summary
+    runs-on: ubuntu-latest
+    needs: [client-ci, server-ci, docker-build-check, security-scan]
+    if: always()
+
+    steps:
+      - name: Pipeline Status
+        run: |
+          if [ "${{ needs.client-ci.result }}" == "failure" ] || \
+             [ "${{ needs.server-ci.result }}" == "failure" ] || \
+             [ "${{ needs.docker-build-check.result }}" == "failure" ]; then
+            echo "❌ CI Pipeline FAILED"
+            exit 1
+          else
+            echo "✅ CI Pipeline PASSED"
+          fi
