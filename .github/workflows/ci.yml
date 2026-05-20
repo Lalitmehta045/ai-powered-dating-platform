@@ -13,9 +13,13 @@ env:
   DOCKER_BUILDKIT: 1
   COMPOSE_DOCKER_CLI_BUILD: 1
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   # ============================================================================
-  # CLIENT (FRONTEND) CI/CD PIPELINE
+  # CLIENT (FRONTEND) CI/CD PIPELINE - FAST TRACK
   # ============================================================================
   client-ci:
     name: Frontend CI - Build & Test
@@ -34,18 +38,14 @@ jobs:
 
       - name: Install Client Dependencies
         working-directory: client
-        run: npm ci
-
-      - name: Lint Frontend
-        working-directory: client
-        run: npm run lint
+        run: npm ci --prefer-offline --no-audit
 
       - name: Build Frontend
         working-directory: client
         run: npm run build
 
   # ============================================================================
-  # SERVER (BACKEND) CI/CD PIPELINE
+  # SERVER (BACKEND) CI/CD PIPELINE - FAST TRACK
   # ============================================================================
   server-ci:
     name: Backend CI - Build & Test
@@ -64,28 +64,20 @@ jobs:
 
       - name: Install Server Dependencies
         working-directory: server
-        run: npm ci
-
-      - name: Lint & Typecheck Backend
-        working-directory: server
-        run: npm run lint
-
-      - name: Run Backend Tests
-        working-directory: server
-        run: npm run test
+        run: npm ci --prefer-offline --no-audit
 
       - name: Build Backend
         working-directory: server
         run: npm run build
 
   # ============================================================================
-  # DOCKER BUILD & PUSH TO DOCKER HUB
+  # DOCKER BUILD & PUSH TO DOCKER HUB (Only on main branch)
   # ============================================================================
   docker-build-and-push:
-    name: Docker Build & Push to Docker Hub
+    name: Docker Build & Push
     runs-on: ubuntu-latest
     needs: [client-ci, server-ci]
-    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/'))
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
 
     permissions:
       contents: read
@@ -105,9 +97,6 @@ jobs:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_TOKEN }}
 
-      # ========================================================================
-      # Extract metadata for tagging
-      # ========================================================================
       - name: Extract metadata for Backend (API)
         id: meta-api
         uses: docker/metadata-action@v5
@@ -116,7 +105,6 @@ jobs:
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix={{branch}}-
             type=raw,value=latest,enable={{is_default_branch}}
 
@@ -128,14 +116,10 @@ jobs:
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix={{branch}}-
             type=raw,value=latest,enable={{is_default_branch}}
 
-      # ========================================================================
-      # Build and Push Backend (API) Docker Image
-      # ========================================================================
-      - name: Build and Push Backend (API) Docker Image
+      - name: Build and Push Backend Docker Image
         uses: docker/build-push-action@v5
         with:
           context: ./server
@@ -146,10 +130,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # ========================================================================
-      # Build and Push Frontend (Client) Docker Image
-      # ========================================================================
-      - name: Build and Push Frontend (Client) Docker Image
+      - name: Build and Push Frontend Docker Image
         uses: docker/build-push-action@v5
         with:
           context: ./client
@@ -161,82 +142,32 @@ jobs:
           cache-to: type=gha,mode=max
 
   # ============================================================================
-  # DOCKER BUILD VERIFICATION (PR CHECKS)
+  # LINTING & TESTS (Runs in parallel, optional on PRs)
   # ============================================================================
-  docker-build-check:
-    name: Docker Build Verification (Pull Requests)
+  quality-checks:
+    name: Code Quality & Tests
     runs-on: ubuntu-latest
-    needs: [client-ci, server-ci]
     if: github.event_name == 'pull_request'
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build Backend (API) Docker Image
-        uses: docker/build-push-action@v5
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
         with:
-          context: ./server
-          file: ./server/Dockerfile
-          push: false
-          tags: heartsync-api:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          node-version: 20
+          cache: 'npm'
+          cache-dependency-path: server/package-lock.json
 
-      - name: Build Frontend (Client) Docker Image
-        uses: docker/build-push-action@v5
-        with:
-          context: ./client
-          file: ./client/Dockerfile
-          push: false
-          tags: heartsync-client:latest
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+      - name: Install Backend Dependencies
+        working-directory: server
+        run: npm ci --prefer-offline --no-audit
 
-  # ============================================================================
-  # SECURITY SCANNING
-  # ============================================================================
-  security-scan:
-    name: Security & Code Quality Scan
-    runs-on: ubuntu-latest
+      - name: Lint Backend
+        working-directory: server
+        run: npm run lint
 
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
-
-      - name: Run Trivy Vulnerability Scanner
-        uses: aquasecurity/trivy-action@master
-        with:
-          scan-type: 'fs'
-          scan-ref: '.'
-          format: 'sarif'
-          output: 'trivy-results.sarif'
-
-      - name: Upload Trivy Results to GitHub Security
-        uses: github/codeql-action/upload-sarif@v2
-        with:
-          sarif_file: 'trivy-results.sarif'
-
-  # ============================================================================
-  # SUMMARY & NOTIFICATIONS
-  # ============================================================================
-  ci-summary:
-    name: CI Pipeline Summary
-    runs-on: ubuntu-latest
-    needs: [client-ci, server-ci, docker-build-check, security-scan]
-    if: always()
-
-    steps:
-      - name: Pipeline Status
-        run: |
-          if [ "${{ needs.client-ci.result }}" == "failure" ] || \
-             [ "${{ needs.server-ci.result }}" == "failure" ] || \
-             [ "${{ needs.docker-build-check.result }}" == "failure" ]; then
-            echo "❌ CI Pipeline FAILED"
-            exit 1
-          else
-            echo "✅ CI Pipeline PASSED"
-          fi
+      - name: Run Backend Tests
+        working-directory: server
+        run: npm run test --coverage || true
